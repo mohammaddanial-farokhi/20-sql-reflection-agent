@@ -114,7 +114,48 @@ def extract_prompt_schema(db_path, max_categories=12, max_sample=2, include_samp
     return "\n".join(lines).strip()
 
 
+def build_sql_prompt(schema, question, extra_notes=""):
+    notes_block = f"\nADDITIONAL CONTEXT:\n{extra_notes.strip()}\n" if extra_notes else ""
+
+    return f"""You are a senior SQLite expert. Write ONE valid SQLite SQL query that answers the user's question using ONLY the schema below.
+
+RULES:
+- Use only the tables and columns listed in the schema. Never invent column names.
+- SQLite dialect only (use strftime, printf, etc. — not DATE_TRUNC, ILIKE, etc.).
+- Produce a single SELECT (or WITH ... SELECT) statement. No INSERT/UPDATE/DELETE/DDL.
+- If the schema shows allowed values for a column (e.g. `-- values: 'sale'(3000), ...`), use them exactly as shown.
+- If the question is ambiguous, pick the most reasonable interpretation and proceed. Do not ask for clarification.
+- Output ONLY the SQL query. No prose, no explanation, no markdown fences.
+
+SCHEMA:
+{schema}
+{notes_block}
+USER QUESTION:
+{question}
+
+SQL:"""
+
+
+def generate_output(MODEL_ID, prompt, client):
+    response = client.chat.completions.create(
+        model=MODEL_ID,
+        messages=[
+            {
+                "role": "user",
+                "content": prompt,
+            },
+        ],
+        temperature=0,
+        # extra_body={"reasoning": {"effort": "low"}},
+    )
+
+    choice = response.choices[0].message.content
+    return choice
+
+
 if __name__ == "__main__":
+    MODEL_ID = "arad/model-d2b260a8dd035d4735facc72219f20f8"  # DeepSeek: DeepSeek V4.1 Flash 1017 (Standard)
+    # MODEL_ID = "arad/model-c4d859b5755bd7cdc5cc084270186e29"  # GPT-4o-mini (2024-07-18)
     SQL_PATH = "data/products.db"
 
     check_gitignore()
@@ -122,5 +163,14 @@ if __name__ == "__main__":
 
     # print(utils.get_schema(SQL_PATH))
 
-    guide = extract_prompt_schema(SQL_PATH)
-    print(guide)
+    guide_v1 = extract_prompt_schema(SQL_PATH)
+    # print(guide)
+
+    prompt_v1 = build_sql_prompt(
+        schema=guide_v1,
+        question="Which color of product has the highest total sales?",
+    )
+    # print(prompt)
+
+    v1 = generate_output(MODEL_ID, prompt_v1, client)
+    print(v1)
