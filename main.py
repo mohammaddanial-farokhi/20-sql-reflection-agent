@@ -354,9 +354,81 @@ def run_and_display(sql, db_path, title="Query Result", max_rows_shown=50):
     return result
 
 
+import json
+
+
+def refine_sql_external_feedback(question, sql_query, schema, model, client, extra_notes=""):
+    notes_block = f"\nADDITIONAL CONTEXT:\n{extra_notes.strip()}\n" if extra_notes else ""
+
+    prompt = f"""You are a senior SQLite reviewer. Decide whether the given SQL correctly answers the user's question.
+
+CRITICAL PRINCIPLE — prefer the original:
+- Do NOT rewrite a correct query for style, preference, or "clarity".
+  If the output already answers the question with the right metric,
+  grouping, columns, and ordering, set verdict="accept" and copy the
+  original SQL verbatim into "refined_sql".
+- Only use verdict="improve" when there is a CONCRETE problem:
+  wrong metric, missing column in SELECT, wrong aggregation, missing/
+  incorrect filter, wrong sort direction, or a clear performance issue.
+- Never swap a window function for a correlated subquery (or vice versa)
+  unless there is a specific correctness or performance reason.
+
+RULES:
+- Use ONLY the tables and columns in the schema below. Never invent identifiers.
+- SQLite dialect only (strftime, printf, etc. — not DATE_TRUNC, ILIKE).
+- Refined SQL must be a single SELECT or WITH ... SELECT statement. No DML/DDL.
+- Prefer readable output: include aggregated columns in SELECT, not only in ORDER BY.
+- If sorting matters, add a stable secondary sort (e.g. ORDER BY x DESC, y ASC).
+
+EVALUATION CRITERIA:
+1. Does the query answer the question directly? (right metric, grouping, filter)
+2. Are the returned columns sufficient to interpret the answer?
+3. Is ORDER BY / LIMIT consistent with the question's intent?
+4. Are the aggregations correct given the schema?
+
+USER QUESTION:
+{question}
+
+ORIGINAL SQL:
+{sql_query}
+
+SCHEMA:
+{schema}
+{notes_block}
+Respond with a STRICT JSON object (no prose, no markdown fences):
+{{
+  "verdict": "accept" | "improve",
+  "feedback": "<1-3 sentences: what is good/bad and why>",
+  "refined_sql": "<final SQL; if verdict=accept, copy ORIGINAL SQL verbatim>"
+}}
+"""
+
+    response = client.chat.completions.create(
+        model=model,
+        messages=[{"role": "user", "content": prompt}],
+    )
+    content = (response.choices[0].message.content or "").strip()
+
+    try:
+        obj = json.loads(content)
+        verdict = str(obj.get("verdict", "")).strip().lower()
+        feedback = str(obj.get("feedback", "")).strip() or "(no feedback)"
+
+        # Hard gate: if reviewer accepted, ignore any rewritten SQL.
+        if verdict == "accept":
+            refined_sql = sql_query
+        else:
+            refined_sql = str(obj.get("refined_sql", sql_query)).strip() or sql_query
+    except Exception:
+        feedback = content or "(reviewer returned empty)"
+        refined_sql = sql_query
+
+    return feedback, refined_sql
+
+
 if __name__ == "__main__":
-    MODEL_ID = "arad/model-d2b260a8dd035d4735facc72219f20f8"  # DeepSeek: DeepSeek V4.1 Flash 1017 (Standard)
-    # MODEL_ID = "arad/model-c4d859b5755bd7cdc5cc084270186e29"  # GPT-4o-mini (2024-07-18)
+    MODEL_ID_1 = "arad/model-d2b260a8dd035d4735facc72219f20f8"  # DeepSeek: DeepSeek V4.1 Flash 1017 (Standard)
+    MODEL_ID_2 = "arad/model-c4d859b5755bd7cdc5cc084270186e29"  # GPT-4o-mini (2024-07-18)
     SQL_PATH = "data/products.db"
 
     check_gitignore()
@@ -367,12 +439,25 @@ if __name__ == "__main__":
     guide_v1 = extract_prompt_schema(SQL_PATH)
     # print(guide)
 
+    user_question = "Sort the colors by total sales in descending order, showing which one has the highest and which one has the lowest sales."
+
     prompt_v1 = build_sql_prompt(
         schema=guide_v1,
-        question="Sort the colors by total sales in descending order, showing which one has the highest and which one has the lowest sales.",
+        question=user_question,
     )
     # print(prompt)
 
-    v1 = generate_output(MODEL_ID, prompt_v1, client)
+    v1 = generate_output(MODEL_ID_1, prompt_v1, client)
     print(v1)
     run_and_display(v1, SQL_PATH)
+
+    feedback, refined_sql = refine_sql_external_feedback(
+        user_question, v1, guide_v1, MODEL_ID_2, client
+    )
+
+    print("-" * 20)
+    print("refine with new model")
+    print("-" * 20)
+    print(f"feedback: {feedback}")
+    print(f"final result:\n{refined_sql}")
+    run_and_display(refined_sql, SQL_PATH)
