@@ -6,6 +6,8 @@ from pathlib import Path
 import utils.db_helpers as utils
 import pandas as pd
 from dotenv import load_dotenv
+import base64
+from IPython.display import display, HTML
 
 
 def check_gitignore():
@@ -153,6 +155,205 @@ def generate_output(MODEL_ID, prompt, client):
     return choice
 
 
+def _in_ipython_kernel():
+    try:
+        from IPython import get_ipython
+
+        shell = get_ipython()
+        if shell is None:
+            return False
+        return shell.__class__.__name__ == "ZMQInteractiveShell"
+    except Exception:
+        return False
+
+
+def print_html(content, title=None, is_image=False):
+    if _in_ipython_kernel():
+        from IPython.display import display, HTML
+        from html import escape as _escape
+
+        def image_to_base64(image_path: str) -> str:
+            with open(image_path, "rb") as f:
+                return base64.b64encode(f.read()).decode("utf-8")
+
+        # --- render body ---
+        if is_image and isinstance(content, str):
+            b64 = image_to_base64(content)
+            rendered = (
+                f'<img src="data:image/png;base64,{b64}" alt="Image" '
+                f'style="max-width:100%; height:auto; border-radius:8px;">'
+            )
+        elif isinstance(content, pd.DataFrame):
+            rendered = content.to_html(
+                classes="pretty-table", index=False, border=0, escape=False
+            )
+        elif isinstance(content, pd.Series):
+            rendered = content.to_frame().to_html(
+                classes="pretty-table", border=0, escape=False
+            )
+        elif isinstance(content, str):
+            rendered = f"<pre><code>{_escape(content)}</code></pre>"
+        else:
+            rendered = f"<pre><code>{_escape(str(content))}</code></pre>"
+
+        css = """
+        <style>
+        .pretty-card{
+          font-family: ui-sans-serif, system-ui;
+          border: 2px solid transparent;
+          border-radius: 14px;
+          padding: 14px 16px;
+          margin: 10px 0;
+          background: linear-gradient(#fff, #fff) padding-box,
+                      linear-gradient(135deg, #3b82f6, #9333ea) border-box;
+          color: #111;
+          box-shadow: 0 4px 12px rgba(0,0,0,.08);
+        }
+        .pretty-title{
+          font-weight:700;
+          margin-bottom:8px;
+          font-size:14px;
+          color:#111;
+        }
+        .pretty-card pre,
+        .pretty-card code {
+          background: #f3f4f6;
+          color: #111;
+          padding: 8px;
+          border-radius: 8px;
+          display: block;
+          overflow-x: auto;
+          font-size: 13px;
+          white-space: pre-wrap;
+        }
+        .pretty-card img { max-width: 100%; height: auto; border-radius: 8px; }
+        .pretty-card table.pretty-table {
+          border-collapse: collapse;
+          width: 100%;
+          font-size: 13px;
+          color: #111;
+        }
+        .pretty-card table.pretty-table th,
+        .pretty-card table.pretty-table td {
+          border: 1px solid #e5e7eb;
+          padding: 6px 8px;
+          text-align: left;
+        }
+        .pretty-card table.pretty-table th { background: #f9fafb; font-weight: 600; }
+        </style>
+        """
+
+        title_html = f'<div class="pretty-title">{title}</div>' if title else ""
+        card = f'<div class="pretty-card">{title_html}{rendered}</div>'
+        display(HTML(css + card))
+        return
+
+    # Header
+    if title:
+        print()
+        print("=" * 70)
+        print(f"  {title}")
+        print("=" * 70)
+
+    # Image cannot be shown in terminal
+    if is_image and isinstance(content, str):
+        print(f"[image] {content}")
+        return
+
+    # DataFrames — clean table
+    if isinstance(content, pd.DataFrame):
+        if content.empty:
+            print("(empty DataFrame)")
+        else:
+            with pd.option_context(
+                "display.max_rows",
+                50,
+                "display.max_columns",
+                None,
+                "display.width",
+                120,
+                "display.max_colwidth",
+                40,
+            ):
+                print(content.to_string(index=False))
+    elif isinstance(content, pd.Series):
+        print(content.to_string())
+    else:
+        print(content)
+
+    print()
+
+
+def execute_sql(query, db_path):
+    if not query or not query.strip():
+        return pd.DataFrame({"error": ["Empty SQL query."]})
+
+    # --- 1) Strip markdown fences if present ---
+    q = query.strip()
+    if q.startswith("```"):
+        # remove leading ```sql or ```
+        q = q.removeprefix("```sql").removeprefix("```").strip()
+        # remove trailing ```
+        if q.endswith("```"):
+            q = q[:-3].strip()
+
+    # --- 2) Safety: allow only SELECT / WITH ---
+    first_word = q.split()[0].upper()
+    if first_word not in ("SELECT", "WITH"):
+        return pd.DataFrame(
+            {"error": [f"Only SELECT/WITH statements are allowed (got: {first_word})."]}
+        )
+
+    # --- 3) Execute ---
+    conn = sqlite3.connect(db_path)
+    try:
+        return pd.read_sql_query(q, conn)
+    except Exception as e:
+        return pd.DataFrame({"error": [str(e)]})
+    finally:
+        conn.close()
+
+
+def run_and_display(sql, db_path, title="Query Result", max_rows_shown=50):
+
+    if not sql or not sql.strip():
+        print("⚠️ SQL is empty.")
+        return pd.DataFrame()
+
+    # 1) Validation: only SELECT / WITH
+    first_word = sql.strip().split()[0].upper()
+    if first_word not in ("SELECT", "WITH"):
+        msg = f"❌ Only SELECT/WITH is allowed. (Received: {first_word})"
+        print_html(msg, title="Blocked")
+        return pd.DataFrame({"error": [msg]})
+
+    # 2) Execute
+    result = execute_sql(sql, db_path)
+
+    # 3) Error?
+    if "error" in result.columns and len(result) == 1:
+        error_msg = result["error"].iloc[0]
+        print_html(f"❌ Query execution error:\n{error_msg}", title=f"{title} — ERROR")
+        return result
+
+    # 4) Empty result?
+    if result.empty:
+        print_html("ℹ️ Query executed but returned no rows.", title=title)
+        return result
+
+    # 5) Display
+    n_rows, n_cols = result.shape
+    subtitle = f"{title}  ·  {n_rows} row(s) × {n_cols} col(s)"
+
+    display_df = result.head(max_rows_shown) if n_rows > max_rows_shown else result
+    if n_rows > max_rows_shown:
+        subtitle += f"  (showing first {max_rows_shown} rows)"
+
+    print_html(display_df, title=subtitle)
+
+    return result
+
+
 if __name__ == "__main__":
     MODEL_ID = "arad/model-d2b260a8dd035d4735facc72219f20f8"  # DeepSeek: DeepSeek V4.1 Flash 1017 (Standard)
     # MODEL_ID = "arad/model-c4d859b5755bd7cdc5cc084270186e29"  # GPT-4o-mini (2024-07-18)
@@ -168,9 +369,10 @@ if __name__ == "__main__":
 
     prompt_v1 = build_sql_prompt(
         schema=guide_v1,
-        question="Which color of product has the highest total sales?",
+        question="Sort the colors by total sales in descending order, showing which one has the highest and which one has the lowest sales.",
     )
     # print(prompt)
 
     v1 = generate_output(MODEL_ID, prompt_v1, client)
     print(v1)
+    run_and_display(v1, SQL_PATH)
